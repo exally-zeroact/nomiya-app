@@ -826,8 +826,7 @@ function hhmm(iso) {
 var LOGIN = null;
 function showLogin(show) {
   if (!LOGIN) return;
-  // ★「パスワードを作り直す」メールから戻ってきたときは閉じない。
-  //   閉じると、入れてはいるのに新しいパスワードを決める画面が消えてしまう。
+  // ★新しいパスワードを決める札と、その終わりの知らせは、こちらからは閉じない。
   if (!show && LOGIN.isRecovery && LOGIN.isRecovery()) return;
   if (show) LOGIN.show();
   else LOGIN.hide();
@@ -953,6 +952,8 @@ async function startAuth() {
       },
     });
   }
+  // ★決める札の間は、だれのデータも読まない（終わったら札が画面を読み直す）
+  if (LOGIN.isRecovery()) return;
   var sess = null;
   try {
     sess = await SB.auth.getSession();
@@ -960,11 +961,12 @@ async function startAuth() {
     sess = null;
   }
   var user = sess && sess.data && sess.data.session ? sess.data.session.user : null;
-  if (!user) {
+  if (LOGIN.afterReset(user)) {
     showLogin(true);
     renderAcct();
     return;
   }
+  if (!user) return; // 残っている人を確かめられない（知らせは部品が出している）
   // ★前に入っていたアカウントと違うなら、端末の控えを捨ててから入る。
   //   （スイート共通ログインで別アプリから入り直した時に、前の店のデータが混ざるのを防ぐ）
   var lastAcc = "";

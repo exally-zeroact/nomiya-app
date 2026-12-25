@@ -329,7 +329,7 @@
           $(id).classList.toggle("hide", id !== which);
         });
         $("btnOut").classList.toggle("hide", which === "login");
-        // メールから戻ってきたときは、新しいパスワードを決める画面を閉じない
+        // 新しいパスワードを決める札と、その終わりの知らせは、こちらからは閉じない
         if (LOGIN && which !== "login" && !(LOGIN.isRecovery && LOGIN.isRecovery())) LOGIN.hide();
       }
       function jp(iso) {
@@ -356,18 +356,24 @@
           onLogin: function () {
             afterLogin();
           },
+          // 人を確かめられない時の［とじる］。ここには出せる物が無いので、売上管理へ
+          onStay: function () {
+            location.href = "nomiya-uriage.html";
+          },
         });
+        // 決める札の間は、だれのデータも読まない（終わったら札が画面を読み直す）
+        if (LOGIN.isRecovery()) return;
         var s = null;
         try {
           s = (await SB.auth.getSession()).data.session;
         } catch (e) {
           /* つながらないときはログイン画面のまま */
         }
-        if (s && s.user) await afterLogin();
-        else {
+        var user = s && s.user ? s.user : null;
+        if (LOGIN.afterReset(user)) {
           show("login");
           LOGIN.show();
-        }
+        } else if (user) await afterLogin();
       }
 
       async function afterLogin() {

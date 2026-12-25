@@ -47,6 +47,7 @@
     ".login-err{min-height:18px;font-size:12px;color:var(--c-danger,#c0392b);margin-bottom:6px;white-space:pre-wrap;}",
     /* ログインと新規登録の間の案内。近い方（新規登録）に付いて見えるよう上を空けて下は詰める */
     ".login-mid{font-size:11.5px;color:var(--c-label,#7aa08c);line-height:1.9;margin:16px 0 7px;word-break:keep-all;}",
+    ".login-who{font-size:15px;font-weight:700;color:var(--c-text,#2f5d45);margin:0 0 14px;white-space:pre-wrap;overflow-wrap:anywhere;}",
     ".login-note{font-size:11px;color:var(--c-label,#7aa08c);line-height:1.7;margin-top:14px;}",
     ".login-forgot{display:inline-block;margin-top:12px;font-size:11.5px;color:var(--c-flabel,#3d6b53);",
     "background:none;border:none;padding:4px 6px;text-decoration:underline;cursor:pointer;",
@@ -105,25 +106,152 @@
     return m;
   }
 
-  /* ★「パスワードを作り直す」メールから戻ってきたか。
-       これを見ないと、戻ってきた人はログインだけできて
-       ★新しいパスワードを決める画面が出ない＝毎回「忘れた」を押す羽目になる★。
-       ★戻り方は当てにならない★（版や設定で # だったり ? だったり、type=recovery が
-       付かないこともある。実際に「そのままログインになった」と司さんに出た）。
-       だから3本立てで見る：
-         ①自分で戻り先に付けた目印（これが主）
-         ②Supabase が付ける type=recovery（# でも ? でも）
-         ③Supabase からの合図 PASSWORD_RECOVERY（mount の中で拾う） */
+  /* ★「パスワードを作り直す」メールのリンクは、ここ（読み込んだ瞬間）で控えて URL から外す★
+       画面が createClient を呼ぶより前＝supabase にリンクを読ませない。
+       読ませると、リンクの人がこの端末に勝手にログインして、今入っている人を押し出す。
+       決める時は「リンクの券」で直に送る（putPassword）＝今入っている人には触らない。
+         券が在る（#access_token と、type=recovery か自分の目印）＝決める札を出す
+         #error・券の無い目印                                  ＝使えないリンク
+       券はこのタブの sessionStorage に置く（読み直しても続く。置けない台では続かないだけ）。 */
   var RESET_MARK = "pwreset=1";
-  var recoveryOn = false;
-  function isRecovery() {
-    if (recoveryOn) return true;
+  var K_TICKET = "exally_pwreset_v1";
+  var K_END = "exally_pwreset_end_v1";
+  var MSG_OK = "パスワードを決めました。";
+  var MSG_DEAD = "このリンクは使えません（期限が切れたか、もう使ったリンクです）。";
+  var ticket = null; // { t: 券, at: 受け取った時刻, life: 使える秒 }
+  var ended = null; // 終わり方 { kind: "ok"|"dead"|"link", email, sub }（だれが入っているか分かるまで残す）
+  var panel = false; // 終わりの知らせを出している間
+
+  function keep(k, v) {
     try {
-      var h = String(location.hash || "") + "&" + String(location.search || "");
-      if (h.indexOf(RESET_MARK) >= 0) return true;
-      return /(^|[#&?])type=recovery(&|$)/.test(h);
+      sessionStorage.setItem(k, JSON.stringify(v));
+      return true;
     } catch {
       return false;
+    }
+  }
+  function kept(k) {
+    try {
+      return JSON.parse(sessionStorage.getItem(k) || "null");
+    } catch {
+      return null;
+    }
+  }
+  function drop(k) {
+    try {
+      sessionStorage.removeItem(k);
+    } catch {
+      /* 使えない台には、もともと置けていない */
+    }
+  }
+  // 券の中身（だれの券か）。見せるためだけに読む。本物かどうかは倉庫が決める。
+  function claimsOf(t) {
+    try {
+      var bin = atob(String(t).split(".")[1].replace(/-/g, "+").replace(/_/g, "/"));
+      var bytes = Uint8Array.from(bin, function (c) {
+        return c.charCodeAt(0);
+      });
+      var o = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes)) || {};
+      return {
+        email: typeof o.email === "string" ? o.email : "",
+        sub: typeof o.sub === "string" ? o.sub : "",
+      };
+    } catch {
+      return { email: "", sub: "" };
+    }
+  }
+  function readLink() {
+    ended = kept(K_END);
+    var h = new URLSearchParams(String(location.hash || "").slice(1));
+    var rest = String(location.search || "")
+      .slice(1)
+      .split("&")
+      .filter(Boolean);
+    var marked = rest.indexOf(RESET_MARK) >= 0;
+    var recovery = marked || h.get("type") === "recovery";
+    var token = recovery ? h.get("access_token") : "";
+    var bad = h.has("error") || h.has("error_code") || h.has("error_description");
+    if (recovery || bad) {
+      rest = rest.filter(function (x) {
+        return x !== RESET_MARK;
+      });
+      history.replaceState(null, "", location.pathname + (rest.length ? "?" + rest.join("&") : ""));
+    }
+    if (token) {
+      ticket = { t: token, at: Date.now(), life: +h.get("expires_in") || 3600 };
+      keep(K_TICKET, ticket);
+      ended = null;
+      drop(K_END);
+    } else if (recovery || bad) {
+      drop(K_TICKET);
+      ended = { kind: "link" };
+      keep(K_END, ended);
+    } else {
+      ticket = kept(K_TICKET);
+      // 何日も後に開き直したタブで、切れた券の札が塞がないように
+      if (ticket && !(Math.abs(Date.now() - ticket.at) < ticket.life * 1000)) {
+        ticket = null;
+        drop(K_TICKET);
+        ended = { kind: "link" };
+        keep(K_END, ended);
+      }
+    }
+  }
+  try {
+    readLink();
+  } catch {
+    /* 読めなければ、ふつうのログイン */
+  }
+  function clearEnd() {
+    ended = null;
+    drop(K_END);
+  }
+  /* だれかのログインが、この端末に残っているか。
+       電波や倉庫の都合で確かめ直せない時、supabase は「だれも居ない」と同じ形で返すが、
+       切断と 500 番台では残した物を消さない（本当に切れた時は、自分で消す）＝それで見分ける。
+       ただし 429・403・408 で断られた時は supabase が消す＝ここでは見分けられない（だれも居ない扱い）。 */
+  function someoneLeft() {
+    try {
+      return Object.keys(localStorage).some(function (k) {
+        return /^sb-.+-auth-token$/.test(k);
+      });
+    } catch {
+      return false;
+    }
+  }
+  // 札か、終わりの知らせを出している間（この間は、画面の側で閉じない）
+  function isRecovery() {
+    return !!ticket || panel;
+  }
+
+  // ★リンクの券で、その人のパスワードだけを変える（supabase のログインは通さない）
+  async function putPassword(token, pw) {
+    var ac = new AbortController();
+    var timer = setTimeout(function () {
+      ac.abort();
+    }, 30000);
+    try {
+      var r = await fetch(root.SUPA.url + "/auth/v1/user", {
+        method: "PUT",
+        headers: {
+          apikey: root.SUPA.key,
+          Authorization: "Bearer " + token,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({ password: pw }),
+        signal: ac.signal,
+      });
+      if (r.ok) return { kind: "ok" };
+      if (r.status === 401 || r.status === 403) return { kind: "dead" };
+      if (r.status === 429 || r.status >= 500) return { kind: "retry" };
+      var j = (await r.json().catch(function () {})) || {};
+      // 返事だけ届かず、もう一度押した時（もうその字に変わっている）
+      if (r.status === 422 && (j.error_code || j.code) === "same_password") return { kind: "ok" };
+      return { kind: "ng", error: { message: j.msg || j.message || "" } };
+    } catch {
+      return { kind: "retry" };
+    } finally {
+      clearTimeout(timer);
     }
   }
 
@@ -155,6 +283,7 @@
       '<div class="login-title">' +
       esc(o.app || "") +
       "</div>" +
+      '<div id="loginMain">' +
       '<div class="login-sub">メールでログイン</div>' +
       '<input class="login-inp" id="loginEmail" type="email" inputmode="email" ' +
       'autocomplete="email" placeholder="メールアドレス">' +
@@ -173,14 +302,22 @@
       '<div class="login-note">' +
       esc(o.note || "一度ログインすれば、次からは自動で入れます。") +
       "</div>" +
-      // ★メールから戻ってきた人が、その場で新しいパスワードを決める所
+      "</div>" +
+      // ★メールのリンクから来た人が、新しいパスワードを決める所
       '<div id="loginReset" style="display:none">' +
       '<div class="login-sub">新しいパスワードを決めてください</div>' +
+      '<div class="login-who" id="loginWho"></div>' +
       '<input class="login-inp" id="loginNew" type="password" ' +
       'autocomplete="new-password" placeholder="新しいパスワード（6文字以上）">' +
       '<div class="login-err" id="loginResetErr"></div>' +
       '<button class="login-btn login-btn-main" type="button" id="btnNewPass">' +
       "このパスワードにする</button>" +
+      '<div><button class="login-forgot" type="button" id="btnResetQuit">やめる</button></div>' +
+      "</div>" +
+      '<div id="loginDone" style="display:none">' +
+      '<div class="login-who" id="loginDoneMsg"></div>' +
+      '<button class="login-btn login-btn-main" type="button" id="btnDone">とじる</button>' +
+      '<div><button class="login-forgot" type="button" id="btnStay">とじる</button></div>' +
       "</div>" +
       "</div>";
 
@@ -189,6 +326,7 @@
     };
     function err(msg) {
       $("loginErr").textContent = msg || "";
+      $("loginErr").style.color = "";
     }
     function busy(on) {
       $("btnLogin").disabled = on;
@@ -197,6 +335,7 @@
     function ok(user) {
       err("");
       $("loginPass").value = "";
+      clearEnd();
       hide();
       if (o.onLogin) o.onLogin(user);
     }
@@ -276,73 +415,137 @@
         "パスワードを作り直すメールを送りました。届いたメールを開いてください";
     }
 
-    // ★新しいパスワードを決める（メールから戻ってきた人だけ）
-    function showReset(on) {
-      var box = $("loginReset");
-      if (!box) return;
-      box.style.display = on ? "" : "none";
-      ["loginEmail", "loginPass", "btnLogin", "btnSignup", "btnForgot"].forEach(function (id) {
-        var el = $(id);
-        if (el) el.style.display = on ? "none" : "";
-      });
-      var mid = ov.querySelector(".login-mid");
-      if (mid) mid.style.display = on ? "none" : "";
+    // 出す物を切り替える（login＝ふだん ／ reset＝決める札 ／ done＝終わりの知らせ）
+    function view(name) {
+      $("loginMain").style.display = name === "login" ? "" : "none";
+      $("loginReset").style.display = name === "reset" ? "" : "none";
+      $("loginDone").style.display = name === "done" ? "" : "none";
+    }
+    // ★新しいパスワードを決める（メールのリンクから来た人だけ）
+    var sending = false;
+    function hold(on) {
+      sending = on;
+      $("btnNewPass").disabled = on;
+      $("btnResetQuit").disabled = on;
     }
     async function setNewPass() {
+      if (sending || !ticket) return;
       var pw = $("loginNew").value;
       if (!pw || pw.length < 6) {
         $("loginResetErr").textContent = "6文字以上で決めてください";
         return;
       }
       $("loginResetErr").textContent = "";
-      busy(true);
-      var r = await sb.auth.updateUser({ password: pw });
-      busy(false);
-      if (r && r.error) {
-        $("loginResetErr").textContent = friendly(r.error);
+      hold(true);
+      var r = await putPassword(ticket.t, pw);
+      if (r.kind === "ok" || r.kind === "dead") {
+        finish(r.kind);
         return;
       }
-      // #のゴミを消してから、ふつうに入る
-      recoveryOn = false;
-      try {
-        var q = String(location.search || "").replace(RESET_MARK, "").replace(/[?&]+$/, "");
-        history.replaceState(null, "", location.pathname + q);
-      } catch {
-        /* 消せなくても入れる */
-      }
-      showReset(false);
-      var u = null;
-      try {
-        u = (await sb.auth.getUser()).data.user;
-      } catch {
-        u = null;
-      }
-      hide();
-      if (o.onLogin) o.onLogin(u || {});
+      hold(false);
+      $("loginResetErr").textContent =
+        r.kind === "retry"
+          ? "つながりませんでした。少し待ってから、もう一度押してください"
+          : friendly(r.error);
     }
-    if ($("btnNewPass")) $("btnNewPass").onclick = setNewPass;
-    if ($("loginNew"))
-      $("loginNew").onkeydown = function (ev) {
-        if (ev.key === "Enter") setNewPass();
-      };
-    // メールから戻ってきていたら、開いた時点でその画面にする
-    if (isRecovery()) {
-      showReset(true);
+    /* ★終わったら必ず読み直す★ 札の間に別のタブで人が替わっていても、
+         前の人の控えを抱えたままログインへ進まない（データを混ぜない）。 */
+    function finish(kind) {
+      var c = claimsOf(ticket.t);
+      ticket = null;
+      drop(K_TICKET);
+      $("loginNew").value = "";
+      if (keep(K_END, { kind: kind, email: c.email, sub: c.sub })) {
+        location.reload();
+        return;
+      }
+      // 控えを置けない台：その場で伝えて、押したら読み直す
+      done(kind === "ok" ? MSG_OK + "\n新しいパスワードで入ってください" : MSG_DEAD, function () {
+        location.reload();
+      });
+    }
+    // stay＝もう1つの釦［とじる］（要る時だけ）
+    function done(msg, next, label, stay) {
+      panel = true;
+      $("loginDoneMsg").textContent = msg;
+      $("btnDone").textContent = label || "とじる";
+      $("btnDone").onclick = next;
+      $("btnStay").style.display = stay ? "" : "none";
+      $("btnStay").onclick = stay || null;
+      view("done");
       show();
     }
-    // ★もう1つの道：Supabase からの合図。目印が消えていてもこれで拾える。
-    try {
-      if (sb && sb.auth && sb.auth.onAuthStateChange) {
-        sb.auth.onAuthStateChange(function (ev) {
-          if (ev === "PASSWORD_RECOVERY") {
-            recoveryOn = true;
-            showReset(true);
-            show();
+    function closeDone() {
+      panel = false;
+      view("login");
+      hide();
+    }
+    /* 起動の時、入っている人（user・居なければ null）を渡して画面が訊く。
+         true＝ログイン欄を出す（だれも居ない／決めた本人＝新しいパスワードで入り直す）
+         false＝出さない。user が居ればそのまま入る（別の人なら知らせも出す）。
+                居なければ、だれか残っているのに確かめられない＝知らせだけ出して止まる。
+                ★ここでログイン欄を出すと、別の人が入った時に、
+                  残っている人の送れていない売上がこの端末から消える★ */
+    function afterReset(user) {
+      var e = ended;
+      if (e && !user && someoneLeft()) {
+        done(
+          (e.kind === "ok" ? MSG_OK : MSG_DEAD) +
+            "\nつながらないため、この端末に入っている人を確かめられません。少し待ってから、開き直してください",
+          function () {
+            location.reload();
+          },
+          "開き直す",
+          function () {
+            say("");
+            $("loginEmail").value = "";
+            closeDone();
+            if (o.onStay) o.onStay();
           }
-        });
+        );
+        return false;
       }
-    } catch {
-      /* 合図が取れなくても、目印の方で拾える */
+      clearEnd();
+      if (!user) return true;
+      if (!e) return false;
+      if (e.kind === "ok" && e.sub && e.sub === user.id) return true;
+      say("");
+      $("loginEmail").value = "";
+      if (e.kind === "link") return false;
+      done(
+        (e.kind === "ok" ? (e.email ? e.email + " の" : "") + MSG_OK : MSG_DEAD) +
+          "\nこの端末には " +
+          (user.email || "別の人") +
+          " が入っています。別の人で入るときは、ログアウトしてから入ってください",
+        closeDone
+      );
+      return false;
+    }
+    // 良い知らせは、赤でなく本文の色で出す
+    function say(msg, good) {
+      err(msg);
+      $("loginErr").style.color = good ? "var(--c-text,#24422f)" : "";
+    }
+    $("btnNewPass").onclick = setNewPass;
+    $("loginNew").onkeydown = function (ev) {
+      if (ev.key === "Enter") setNewPass();
+    };
+    // 使わない人の抜け道（券を捨てて、ふつうに開き直す）
+    $("btnResetQuit").onclick = function () {
+      if (sending) return;
+      ticket = null;
+      drop(K_TICKET);
+      location.reload();
+    };
+    if (ticket) {
+      $("loginWho").textContent = claimsOf(ticket.t).email;
+      view("reset");
+      show();
+    } else if (ended && ended.kind === "ok") {
+      say(MSG_OK + "\n新しいパスワードで入ってください", true);
+      $("loginEmail").value = ended.email || "";
+    } else if (ended) {
+      say(MSG_DEAD + "\n決め直すときは、メールを入れて「パスワードを忘れた」を押してください");
     }
 
     $("btnLogin").onclick = login;
@@ -358,7 +561,7 @@
       error: err,
       el: ov,
       isRecovery: isRecovery,
-      showReset: showReset,
+      afterReset: afterReset,
     };
   }
 

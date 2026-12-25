@@ -113,142 +113,292 @@ test.describe("ログイン画面（全アプリ共通）", () => {
   });
 });
 
-/* ★パスワードを作り直すメールから戻ってきた人の道（2026-08-07）
-   これが無いと、戻ってきた人はログインだけできて新しいパスワードを決められず、
-   次に開いたときにまた「忘れた」を押す羽目になる（＝直っていない）。 */
-test.describe("パスワードを作り直して戻ってきたとき", () => {
-  test("★新しいパスワードを決める画面が出て、決めたら中に入れる", async ({ page }) => {
-    const errors = [];
-    page.on("pageerror", (e) => errors.push(String(e)));
+/* ★パスワードを作り直すメールのリンクから来た人の道（2026-08-07・作り直し 2026-12-25）
+   前は「今この端末に入っている人」のパスワードを変えていた＝札を出したまま別のタブで
+   B が入ると、B のパスワードが変わった。今は「リンクの券」で直に送る。
+   だから試験は ★だれの券で送ったか★ を見る。 */
+test.describe("パスワードを作り直すリンクから来たとき", () => {
+  const b64 = (o) => Buffer.from(JSON.stringify(o)).toString("base64url");
+  const MAIL = "店ママ@example.invalid"; // 日本語でも字が化けないこと
+  const TOKEN = `${b64({ alg: "HS256" })}.${b64({ sub: "u-a", email: MAIL })}.c2ln`;
+  const LINK = `?pwreset=1#access_token=${TOKEN}&expires_in=3600&type=recovery`;
+  const DEAD = "?pwreset=1#error=access_denied&error_code=otp_expired";
+
+  // who＝この端末に今入っている人。倉庫の PUT は answers の順に答える（無くなったら200）
+  async function open(page, url, { who = "", answers = [], delay = 0 } = {}) {
+    const w = { errors: [], puts: [] };
+    page.on("pageerror", (e) => w.errors.push(String(e)));
     await page.route(/cdn\.jsdelivr\.net/, (r) => r.abort());
-    await page.addInitScript(() => {
-      window.__NEWPASS = null;
-      window.supabase = {
-        createClient() {
-          const res = (d, e) => Promise.resolve({ data: d, error: e || null });
-          return {
-            auth: {
-              getSession: () => res({ session: { user: { id: "u1", email: "a@b.c" } } }),
-              getUser: () => res({ user: { id: "u1", email: "a@b.c" } }),
-              updateUser: ({ password }) => {
-                window.__NEWPASS = password;
-                return res({ user: { id: "u1" } });
-              },
-              signInWithPassword: () => res({ user: { id: "u1" } }),
-              signUp: () => res({ user: { id: "u1" } }),
-              resetPasswordForEmail: () => res({}),
-              signOut: () => res({}),
-              onAuthStateChange: () => ({ data: { subscription: { unsubscribe() {} } } }),
-            },
-            from: () => ({
-              select: function () {
-                return this;
-              },
-              eq: function () {
-                return this;
-              },
-              maybeSingle: () => res(null),
-              then: (f) => res([]).then(f),
-            }),
-          };
-        },
+    await page.route(/\/auth\/v1\/user$/, async (r) => {
+      const q = r.request();
+      const headers = {
+        "access-control-allow-origin": "*",
+        "access-control-allow-headers": "*, authorization",
+        "access-control-allow-methods": "*",
       };
+      if (q.method() === "OPTIONS") return r.fulfill({ status: 200, headers });
+      const h = await q.allHeaders();
+      w.puts.push({ by: h.authorization, key: !!h.apikey, body: q.postDataJSON() });
+      if (delay) await new Promise((f) => setTimeout(f, delay));
+      const a = answers.length ? answers.shift() : { status: 200 };
+      if (a.status === 0) return r.abort();
+      return r.fulfill({ status: a.status, headers, json: a.json || {} });
     });
-    // ★メールのリンクと同じ形。戻り方は版によって違うので、どれでも拾えること。
-    await page.goto("/nomiya-uriage.html#access_token=xxx&type=recovery");
-    await page.waitForTimeout(700);
-    await expect(page.locator("#loginOv"), "戻ってきたのにログイン画面が閉じている").toHaveClass(
-      /open/
-    );
-    await expect(page.locator("#loginReset"), "新しいパスワードを決める所が無い").toBeVisible();
-    await expect(page.locator("#loginPass"), "ふだんのログイン欄が出たまま").toBeHidden();
-    // 短いパスワードは断る
-    await page.locator("#loginNew").fill("123");
-    await page.locator("#btnNewPass").click();
-    await page.waitForTimeout(200);
-    await expect(page.locator("#loginResetErr")).toContainText("6文字以上");
-    expect(await page.evaluate(() => window.__NEWPASS)).toBe(null);
-    // 決めたら中に入れる
-    await page.locator("#loginNew").fill("newpass123");
-    await page.locator("#btnNewPass").click();
-    await page.waitForTimeout(600);
-    expect(await page.evaluate(() => window.__NEWPASS), "新しいパスワードにしていない").toBe(
-      "newpass123"
-    );
-    await expect(page.locator("#loginOv"), "決めたのに閉じない").not.toHaveClass(/open/);
-    expect(page.url(), "#のゴミが残っている").not.toContain("type=recovery");
-    expect(errors, `pageerror: ${errors.join(" | ")}`).toEqual([]);
-  });
-
-
-  /* ★司さん実機（2026-08-07）：メールから行ったら「そのままログイン」になった。
-     ＝戻り方に type=recovery が付かない版があるということ。
-     だから、こちらで付ける目印と、Supabaseからの合図でも拾えること。 */
-  for (const [name, url] of [
-    ["自分で付けた目印だけ（type=recovery が付かない版）", "/nomiya-uriage.html?pwreset=1"],
-    ["? に type=recovery が付く版", "/nomiya-uriage.html?type=recovery"],
-    ["目印と合図の両方", "/nomiya-uriage.html?pwreset=1#access_token=x&type=recovery"],
-  ]) {
-    test(`★どの戻り方でも決める画面になる：${name}`, async ({ page }) => {
-      const errors = [];
-      page.on("pageerror", (e) => errors.push(String(e)));
-      await page.route(/cdn\.jsdelivr\.net/, (r) => r.abort());
-      await page.addInitScript({ path: "tests/e2e/fake-supabase.js" });
-      await page.goto(url);
-      await page.waitForTimeout(800);
-      await expect(page.locator("#loginOv"), "そのままログインになっている").toHaveClass(/open/);
-      await expect(page.locator("#loginReset"), "決める画面が出ない").toBeVisible();
-      expect(errors, `pageerror: ${errors.join(" | ")}`).toEqual([]);
-    });
-  }
-
-  test("★Supabaseからの合図（PASSWORD_RECOVERY）だけでも決める画面になる", async ({ page }) => {
-    const errors = [];
-    page.on("pageerror", (e) => errors.push(String(e)));
-    await page.route(/cdn\.jsdelivr\.net/, (r) => r.abort());
-    await page.addInitScript(() => {
-      window.__FIRE = null;
+    await page.addInitScript((me) => {
       const res = (d, e) => Promise.resolve({ data: d, error: e || null });
+      const session = () => (me ? { user: { id: me, email: me + "@example.invalid" } } : null);
+      window.__READS = 0;
       window.supabase = {
         createClient() {
+          window.__URL_AT_CREATE = location.href; // 部品がリンクを読める状態だったか
           return {
             auth: {
-              getSession: () => res({ session: { user: { id: "u1", email: "a@b.c" } } }),
-              getUser: () => res({ user: { id: "u1", email: "a@b.c" } }),
-              updateUser: () => res({ user: { id: "u1" } }),
-              signInWithPassword: () => res({ user: { id: "u1" } }),
-              signUp: () => res({ user: { id: "u1" } }),
-              resetPasswordForEmail: () => res({}),
+              // __stuck＝人は残っているのに、確かめ直しだけ転ぶ（error＝返事で・throw＝投げて）
+              getSession: () => {
+                const stuck = localStorage.getItem("__stuck");
+                if (stuck === "throw") return Promise.reject(new Error("Failed to fetch"));
+                if (stuck) return res({ session: null }, { message: "Failed to fetch" });
+                return res({ session: session() });
+              },
+              getUser: () => res(session() || { user: null }),
+              updateUser: () => {
+                window.__UPDATED = true; // 「今入っている人」で送る道。通ってはいけない
+                return res({ user: { id: me } });
+              },
               signOut: () => res({}),
+              resetPasswordForEmail: () => res({}),
               onAuthStateChange: (cb) => {
                 window.__FIRE = cb;
                 return { data: { subscription: { unsubscribe() {} } } };
               },
             },
-            from: () => ({
-              select: function () {
-                return this;
-              },
-              eq: function () {
-                return this;
-              },
-              maybeSingle: () => res(null),
-              then: (f) => res([]).then(f),
-            }),
+            from: () => {
+              window.__READS++;
+              const q = { then: (f) => res([]).then(f), maybeSingle: () => res(null) };
+              q.select = q.eq = q.range = q.insert = q.upsert = () => q;
+              return q;
+            },
           };
         },
       };
+    }, who);
+    await page.goto(url, { waitUntil: "load" });
+    return w;
+  }
+  const decide = async (page, pw) => {
+    await page.locator("#loginNew").fill(pw);
+    await page.locator("#btnNewPass").click();
+  };
+
+  for (const [name, PAGE] of [
+    ["売上管理", "/nomiya-uriage.html"],
+    ["管理", "/castally-admin.html"],
+  ]) {
+    test(`★${name}: リンクの券で送る・決めたらログイン欄へ`, async ({ page }) => {
+      const w = await open(page, PAGE + LINK);
+      await expect(page.locator("#loginReset")).toBeVisible();
+      await expect(page.locator("#loginPass"), "ふだんのログイン欄が出たまま").toBeHidden();
+      await expect(page.locator("#loginWho"), "だれの分か出ない").toHaveText(MAIL);
+      expect(await page.evaluate(() => window.__URL_AT_CREATE), "部品にリンクを読ませた").toMatch(
+        /\.html$/
+      );
+      // 短いパスワードは断る
+      await decide(page, "12345");
+      await expect(page.locator("#loginResetErr")).toContainText("6文字以上");
+      expect(w.puts).toEqual([]);
+      await decide(page, "newpass123");
+      await expect(page.locator("#loginErr")).toHaveText(
+        "パスワードを決めました。 新しいパスワードで入ってください"
+      );
+      expect(w.puts, "リンクの券で1回だけ送っていない").toEqual([
+        { by: "Bearer " + TOKEN, key: true, body: { password: "newpass123" } },
+      ]);
+      expect(await page.evaluate(() => window.__UPDATED), "今入っている人で送った").toBe(undefined);
+      await expect(page.locator("#loginEmail")).toBeVisible();
+      await expect(page.locator("#loginEmail")).toHaveValue(MAIL);
+      await expect(page.locator("#loginReset")).toBeHidden();
+      // 終わった札は、開き直しても戻らない
+      await page.reload({ waitUntil: "load" });
+      await expect(page.locator("#loginEmail")).toBeVisible();
+      await expect(page.locator("#loginErr")).toHaveText("");
+      expect(w.errors).toEqual([]);
     });
-    // 目印も type=recovery も付かない、ふつうのURLで開く
-    await page.goto("/nomiya-uriage.html");
-    await page.waitForTimeout(700);
-    await expect(page.locator("#loginReset")).toBeHidden();
-    // ここで Supabase が「作り直しだ」と教えてくる
-    await page.evaluate(() => window.__FIRE && window.__FIRE("PASSWORD_RECOVERY", {}));
-    await page.waitForTimeout(300);
-    await expect(page.locator("#loginOv"), "合図が来たのに閉じたまま").toHaveClass(/open/);
-    await expect(page.locator("#loginReset"), "合図が来たのに決める画面が出ない").toBeVisible();
-    expect(errors, `pageerror: ${errors.join(" | ")}`).toEqual([]);
+
+    test(`★${name}: 別の人が入っている端末でも、その人に触らない`, async ({ page }) => {
+      const w = await open(page, PAGE + LINK, { who: "u-b" });
+      await expect(page.locator("#loginReset")).toBeVisible();
+      await page.waitForTimeout(300);
+      expect(await page.evaluate(() => window.__READS), "札の裏でデータを読んだ").toBe(0);
+      await decide(page, "newpass123");
+      await expect(page.locator("#loginDoneMsg")).toContainText("パスワードを決めました");
+      await expect(page.locator("#loginDoneMsg")).toContainText("u-b@example.invalid");
+      await expect(page.locator("#loginEmail"), "入っている人を押し出す欄が出た").toBeHidden();
+      expect(w.puts.map((p) => p.by)).toEqual(["Bearer " + TOKEN]);
+      expect(await page.evaluate(() => window.__UPDATED)).toBe(undefined);
+      await page.locator("#btnDone").click();
+      await expect(page.locator("#loginOv"), "元の画面に戻れない").toBeHidden();
+      expect(w.errors).toEqual([]);
+    });
+
+    test(`${name}: 決めた本人が入ったままなら、ログイン欄を出す`, async ({ page }) => {
+      const w = await open(page, PAGE + LINK, { who: "u-a" });
+      await decide(page, "newpass123");
+      await expect(page.locator("#loginErr")).toContainText("パスワードを決めました");
+      await expect(page.locator("#loginEmail")).toBeVisible();
+      expect(w.errors).toEqual([]);
+    });
+
+    for (const how of ["error", "throw"]) {
+      test(`★${name}: 残っている人を確かめられない時（${how}）は、ログイン欄を出さない`, async ({
+        page,
+      }) => {
+        const w = await open(page, PAGE + LINK, { who: "u-b" });
+        const MADA = "B-mada"; // B の、まだ送れていない売上
+        await page.evaluate(
+          ([how, id]) => {
+            const t = "2026-12-02T00:00:00.000Z";
+            const sale = { id, date: "2026-12-02", name: id, people: 1, amount: 500, pay: "cash" };
+            localStorage.setItem("__stuck", how);
+            localStorage.setItem("sb-test-auth-token", "{}");
+            localStorage.setItem("nomiya_account_v1", "u-b");
+            localStorage.setItem(
+              "nomiya_sales_v1",
+              JSON.stringify([{ ...sale, receipt: "none", crew: [], createdAt: t, updatedAt: t }])
+            );
+          },
+          [how, MADA]
+        );
+        const local = () => page.evaluate(() => localStorage.getItem("nomiya_sales_v1") || "");
+        await decide(page, "newpass123");
+        const msg = page.locator("#loginDoneMsg");
+        await expect(msg).toContainText("パスワードを決めました");
+        await expect(msg).toContainText("つながらない");
+        await expect(page.locator("#loginEmail"), "残っている人を押し出す欄が出た").toBeHidden();
+        expect(await local()).toContain(MADA);
+        // まだ転ぶ間は、何度開き直しても同じ
+        await page.locator("#btnDone").click();
+        await page.waitForLoadState("load");
+        await expect(msg).toContainText("つながらない");
+        // 抜け道：ログイン欄は出さずに閉じる。未送信は残る
+        await page.locator("#btnStay").click();
+        if (PAGE.includes("admin")) {
+          await page.waitForURL(/nomiya-uriage\.html$/);
+          await page.locator("#btnStay").click();
+        }
+        await expect(page.locator("#loginOv")).toBeHidden();
+        await page.evaluate(() => document.getElementById("btnLogout").click());
+        await page.waitForTimeout(200);
+        await expect(page.locator("#loginOv"), "未送信が在るのにログアウトした").toBeHidden();
+        expect(await local()).toContain(MADA);
+        // つながったら、今まで通り B の知らせへ
+        await page.evaluate(() => localStorage.removeItem("__stuck"));
+        await page.reload({ waitUntil: "load" });
+        await expect(msg).toContainText("u-b@example.invalid");
+        await expect(page.locator("#btnStay")).toBeHidden();
+        await page.locator("#btnDone").click();
+        await expect(page.locator("#loginOv")).toBeHidden();
+        expect(await local()).toContain(MADA);
+        // 知らせは1回だけ
+        await page.reload({ waitUntil: "load" });
+        await expect.poll(() => page.evaluate(() => window.__READS)).toBeGreaterThan(0);
+        await expect(page.locator("#loginOv")).toBeHidden();
+        expect(w.errors).toEqual([]);
+      });
+    }
+
+    test(`${name}: 残っていたログインが本当に切れていたら、すぐログイン欄を出す`, async ({
+      page,
+    }) => {
+      const w = await open(page, PAGE + LINK);
+      // 部品が端末の控えを消した後の形（error は返るが、だれも残っていない）
+      await page.evaluate(() => localStorage.setItem("__stuck", "error"));
+      await decide(page, "newpass123");
+      await expect(page.locator("#loginErr")).toContainText("パスワードを決めました");
+      await expect(page.locator("#loginEmail")).toHaveValue(MAIL);
+      expect(w.errors).toEqual([]);
+    });
+
+    test(`★${name}: 使えないリンク・印だけ・合図だけでは札を出さない`, async ({ page }) => {
+      const w = await open(page, PAGE + DEAD);
+      for (const url of [DEAD, "?pwreset=1", "?pwreset=1#type=recovery"]) {
+        await page.goto("about:blank");
+        await page.goto(PAGE + url, { waitUntil: "load" });
+        await expect(page.locator("#loginErr"), url).toContainText("このリンクは使えません");
+        await expect(page.locator("#loginEmail"), url).toBeVisible();
+        await expect(page.locator("#loginReset"), url).toBeHidden();
+        expect(page.url(), "URL にゴミが残っている").toMatch(/\.html$/);
+      }
+      await page.evaluate(() => window.__FIRE && window.__FIRE("PASSWORD_RECOVERY", {}));
+      await page.waitForTimeout(200);
+      await expect(page.locator("#loginReset"), "別のタブの合図で札が出た").toBeHidden();
+      expect(w.errors).toEqual([]);
+    });
+
+    test(`★${name}: 入っている人は、使えないリンクで塞がない`, async ({ page }) => {
+      const w = await open(page, PAGE + DEAD, { who: "u-b" });
+      await expect.poll(() => page.evaluate(() => window.__READS)).toBeGreaterThan(0);
+      await expect(page.locator("#loginOv")).toBeHidden();
+      expect(page.url()).toMatch(/\.html$/);
+      expect(w.errors).toEqual([]);
+    });
+
+    test(`${name}: 切れた券は訳を言ってログイン欄へ・つながらない時は札が残る`, async ({
+      page,
+    }) => {
+      const w = await open(page, PAGE + LINK, {
+        answers: [{ status: 0 }, { status: 429 }, { status: 500 }, { status: 401 }],
+      });
+      for (let n = 1; n <= 3; n++) {
+        await decide(page, "newpass" + n);
+        await expect.poll(() => w.puts.length).toBe(n);
+        await expect(page.locator("#loginResetErr")).toContainText("つながりませんでした");
+        await expect(page.locator("#btnNewPass")).toBeEnabled();
+      }
+      await page.reload({ waitUntil: "load" });
+      await expect(page.locator("#loginReset"), "読み直したら札が消えた").toBeVisible();
+      await decide(page, "newpass4");
+      await expect(page.locator("#loginErr")).toContainText("このリンクは使えません");
+      await expect(page.locator("#loginEmail")).toBeVisible();
+      expect(w.errors).toEqual([]);
+    });
+  }
+
+  test("返事だけ失われて押し直しても、決まったと言う（same_password）", async ({ page }) => {
+    const same = { status: 422, json: { code: 422, error_code: "same_password", msg: "x" } };
+    const weak = { status: 422, json: { code: 422, error_code: "weak_password", msg: "x" } };
+    await open(page, "/nomiya-uriage.html" + LINK, { answers: [weak, { status: 0 }, same] });
+    await decide(page, "newpass123");
+    await expect(page.locator("#loginResetErr")).toContainText("うまくいきませんでした");
+    await decide(page, "newpass123");
+    await expect(page.locator("#loginResetErr")).toContainText("つながりませんでした");
+    await decide(page, "newpass123");
+    await expect(page.locator("#loginErr")).toContainText("パスワードを決めました");
+  });
+
+  test("二度押しても送るのは1回・送る間は押せない", async ({ page }) => {
+    const w = await open(page, "/nomiya-uriage.html" + LINK, { delay: 500 });
+    await page.locator("#loginNew").fill("newpass123");
+    await page.evaluate(() => {
+      const b = document.getElementById("btnNewPass");
+      b.click();
+      b.click();
+      document
+        .getElementById("loginNew")
+        .dispatchEvent(new KeyboardEvent("keydown", { key: "Enter" }));
+    });
+    await expect(page.locator("#btnNewPass")).toBeDisabled();
+    await expect(page.locator("#loginErr")).toContainText("パスワードを決めました");
+    expect(w.puts.length).toBe(1);
+  });
+
+  test("★使わない人は「やめる」で抜けられる・券も捨てる", async ({ page }) => {
+    const w = await open(page, "/nomiya-uriage.html" + LINK, { who: "u-b" });
+    await page.locator("#btnResetQuit").click();
+    await expect(page.locator("#loginOv")).toBeHidden();
+    await page.reload({ waitUntil: "load" });
+    await expect.poll(() => page.evaluate(() => window.__READS)).toBeGreaterThan(0);
+    await expect(page.locator("#loginOv"), "捨てた札が戻ってきた").toBeHidden();
+    expect(w.puts).toEqual([]);
   });
 
   test("★メールの戻り先に、自分の目印を付けて送っている", async ({ page }) => {
@@ -337,10 +487,7 @@ test.describe("エラーの言い方は必ず日本語", () => {
       return list.map((m) => ({ in: m, out: window.ExallyLogin.friendly({ message: m }) }));
     });
     for (const r of out) {
-      expect(
-        /[぀-ヿ一-鿿]/.test(r.out),
-        `英語のまま出ている: 「${r.in}」→「${r.out}」`
-      ).toBe(true);
+      expect(/[぀-ヿ一-鿿]/.test(r.out), `英語のまま出ている: 「${r.in}」→「${r.out}」`).toBe(true);
     }
     // 「あと何秒」は、その秒数をそのまま伝える
     const wait = out.find((r) => r.in.includes("53 seconds"));
